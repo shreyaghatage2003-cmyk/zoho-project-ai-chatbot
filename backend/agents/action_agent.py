@@ -43,13 +43,29 @@ class ActionAgent:
         # Resolve project
         if not params.get("project_id"):
             project_name = params.pop("project_name", None)
-            if project_name and self.long_term:
-                found = await self.long_term.find_project(project_name)
-                if found:
-                    params["project_id"] = found["id"]
-                    if not session_context.get("current_project_id"):
-                        session_context["current_project_id"] = found["id"]
-                        session_context["current_project_name"] = found["name"]
+            if project_name:
+                # First try long-term memory
+                if self.long_term:
+                    found = await self.long_term.find_project(project_name)
+                    if found:
+                        params["project_id"] = found["id"]
+
+                # If not in memory, fetch live from Zoho
+                if not params.get("project_id"):
+                    try:
+                        projects = await self.zoho.list_projects()
+                        if self.long_term and projects:
+                            await self.long_term.save_projects(projects)
+                        pname_lower = project_name.lower()
+                        for p in projects:
+                            name = p.get("name", "")
+                            pid = str(p.get("id_string") or p.get("id"))
+                            if pname_lower in name.lower() or name.lower() in pname_lower:
+                                params["project_id"] = pid
+                                break
+                    except Exception as e:
+                        logger.warning("Could not fetch projects live: %s", e)
+
             # Fall back to session context
             if not params.get("project_id"):
                 params["project_id"] = session_context.get("current_project_id", "")
@@ -57,10 +73,31 @@ class ActionAgent:
         # Resolve task
         if not params.get("task_id"):
             task_name = params.pop("task_name", None)
-            if task_name and self.long_term and params.get("project_id"):
-                found = await self.long_term.find_task(params["project_id"], task_name)
-                if found:
-                    params["task_id"] = found["id"]
+            if task_name and params.get("project_id"):
+                # First try long-term memory
+                if self.long_term:
+                    found = await self.long_term.find_task(params["project_id"], task_name)
+                    if found:
+                        params["task_id"] = found["id"]
+
+                # If not in memory, fetch live from Zoho and search by name
+                if not params.get("task_id"):
+                    try:
+                        tasks = await self.zoho.list_tasks(params["project_id"])
+                        # Save to memory for future use
+                        if self.long_term and tasks:
+                            await self.long_term.save_tasks(params["project_id"], "", tasks)
+                        # Find by name (case-insensitive partial match)
+                        tname_lower = task_name.lower()
+                        for t in tasks:
+                            name = t.get("name", "")
+                            tid = str(t.get("id_string") or t.get("id"))
+                            if tname_lower in name.lower() or name.lower() in tname_lower:
+                                params["task_id"] = tid
+                                break
+                    except Exception as e:
+                        logger.warning("Could not fetch tasks live: %s", e)
+
             if not params.get("task_id"):
                 params["task_id"] = session_context.get("current_task_id", "")
 
@@ -126,10 +163,9 @@ class ActionAgent:
 
         # Validate required params
         if action == "delete_task":
-            if not params.get("project_id") or not params.get("task_id"):
+            if not params.get("project_id") or not params.get("task_id") or params.get("task_id") in ("", "None", None):
                 return (
-                    "I need both project and task to delete. "
-                    "Say **'show tasks'** first to see task names, then try again."
+                    "I couldn't find that task. Please say **'show tasks'** first to see all task names, then try again with the exact name."
                 )
         elif action == "create_task":
             if not params.get("project_id") or not params.get("name"):
